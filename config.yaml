@@ -1,0 +1,15 @@
+llm:
+  temperature: 0.1
+  base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  api_key: sk-56c7427bd02243b5808da837d80ef6af
+  model: qwen3-max-2026-01-23
+pipeline:
+  use_mock: false
+  checklist:
+    - 功能点描述完整
+    - 异常场景覆盖
+    - 业务逻辑设计合理
+    - 可执行步骤清晰
+
+workspace:
+  root: .

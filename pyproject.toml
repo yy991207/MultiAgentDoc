@@ -1,0 +1,14 @@
+[project]
+name = "MultiAgentDoc"
+version = "0.1.0"
+description = "LangGraph + DeepAgent 多智能体需求开发文档流程"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "deepagents>=0.3.6",
+  "langgraph>=1.0.6",
+  "pyyaml>=6.0.3",
+]
+
+[project.scripts]
+ma-cli = "multi_agent_pipeline.cli:main"
