@@ -24,3 +24,6 @@ venv/
 dist/
 build/
 *.egg-info/
+
+# Local runtime config
+config.yaml
