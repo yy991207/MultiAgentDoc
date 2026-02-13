@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,15 @@ def _ask_yes_no(question: str, default_no: bool = True) -> bool:
     if raw == "n":
         return False
     return not default_no if raw == "" else False
+
+
+def _save_final_doc(workspace_root: Path, content: str) -> Path:
+    doc_dir = workspace_root / "doc"
+    doc_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    output_path = doc_dir / f"最终开发文档-{timestamp}.md"
+    output_path.write_text(content, encoding="utf-8")
+    return output_path
 
 
 def main() -> int:
@@ -137,6 +147,12 @@ def main() -> int:
 
         print("\n[最终输出]\n")
         print(state_snapshot.get("final_doc", ""))
+        saved_path = _save_final_doc(
+            workspace_root=workspace_root,
+            content=state_snapshot.get("final_doc", ""),
+        )
+        print("\n[文档已保存]\n")
+        print(saved_path)
         print("\n[判定说明]\n")
         print(state_snapshot.get("c_reason", ""))
         return 0
