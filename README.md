@@ -76,7 +76,19 @@ PYTHONPATH=src python -m multi_agent_pipeline.cli --prompt "写一个电商登�
 
 也就是：不做自动无限循环，是否继续完全由你控制。
 
-## 5. 项目结构
+## 5. 记忆机制（已启用）
+
+当前已启用 `checkpoint + 固定 thread_id`，每个 Agent 的会话记忆连续：
+- Agent A: `agent_a_thread`
+- Agent B: `agent_b_thread`
+- Agent C: `agent_c_thread`
+
+实现方式：
+- 使用 `SqliteSaver` 作为 checkpointer
+- checkpoint 文件落在 `doc/.checkpoint/agent_memory.sqlite`
+- 每次模型调用都绑定对应 `thread_id`
+
+## 6. 项目结构
 
 ```text
 MultiAgentDoc/
@@ -97,7 +109,7 @@ MultiAgentDoc/
     └── 工作记录 - 2026 年 0212.md
 ```
 
-## 6. 常见问题
+## 7. 常见问题
 
 ### 6.1 为什么会看到很多 SSE chunk 输出？
 因为当前默认开启了流式输出，方便观察每个 Agent 的实时文本结果。

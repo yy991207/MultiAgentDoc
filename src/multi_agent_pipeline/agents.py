@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -10,6 +11,7 @@ from typing import Any, Callable
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
 from langchain.chat_models import init_chat_model
+from langgraph.checkpoint.sqlite import SqliteSaver
 
 from .config import AppConfig
 from .errors import AppError, ErrorCode
@@ -199,6 +201,10 @@ class DeepAgentClient(BaseAgentClient):
     agent_a: Any
     agent_b: Any
     agent_c: Any
+    thread_id_a: str
+    thread_id_b: str
+    thread_id_c: str
+    checkpoint_conn: sqlite3.Connection
     sse_callback: SseCallback | None = None
 
     @classmethod
@@ -210,27 +216,37 @@ class DeepAgentClient(BaseAgentClient):
     ) -> "DeepAgentClient":
         backend = FilesystemBackend(root_dir=workspace_root, virtual_mode=False)
         llm = _build_langchain_model(config)
+        checkpoint_dir = workspace_root / "doc" / ".checkpoint"
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        checkpoint_conn = sqlite3.connect(checkpoint_dir / "agent_memory.sqlite", check_same_thread=False)
+        checkpointer = SqliteSaver(checkpoint_conn)
 
         a_prompt = _agent_a_system_prompt()
         b_prompt = _agent_b_system_prompt()
         c_prompt = _agent_c_system_prompt()
+        thread_id_a = "agent_a_thread"
+        thread_id_b = "agent_b_thread"
+        thread_id_c = "agent_c_thread"
 
         agent_a = create_deep_agent(
             model=llm,
             system_prompt=a_prompt,
             backend=backend,
+            checkpointer=checkpointer,
             middleware=[ToolPermissionMiddleware(ToolPermissionPolicy(AGENT_A_ALLOWED_TOOLS))],
         )
         agent_b = create_deep_agent(
             model=llm,
             system_prompt=b_prompt,
             backend=backend,
+            checkpointer=checkpointer,
             middleware=[ToolPermissionMiddleware(ToolPermissionPolicy(AGENT_BC_ALLOWED_TOOLS))],
         )
         agent_c = create_deep_agent(
             model=llm,
             system_prompt=c_prompt,
             backend=backend,
+            checkpointer=checkpointer,
             middleware=[ToolPermissionMiddleware(ToolPermissionPolicy(AGENT_BC_ALLOWED_TOOLS))],
         )
 
@@ -238,21 +254,43 @@ class DeepAgentClient(BaseAgentClient):
             sse_callback("agent_permissions", {"agent": "agent_a", "tools": sorted(AGENT_A_ALLOWED_TOOLS)})
             sse_callback("agent_permissions", {"agent": "agent_b", "tools": sorted(AGENT_BC_ALLOWED_TOOLS)})
             sse_callback("agent_permissions", {"agent": "agent_c", "tools": sorted(AGENT_BC_ALLOWED_TOOLS)})
+            sse_callback("agent_thread", {"agent": "agent_a", "thread_id": thread_id_a})
+            sse_callback("agent_thread", {"agent": "agent_b", "thread_id": thread_id_b})
+            sse_callback("agent_thread", {"agent": "agent_c", "thread_id": thread_id_c})
 
-        return cls(agent_a=agent_a, agent_b=agent_b, agent_c=agent_c, sse_callback=sse_callback)
+        return cls(
+            agent_a=agent_a,
+            agent_b=agent_b,
+            agent_c=agent_c,
+            thread_id_a=thread_id_a,
+            thread_id_b=thread_id_b,
+            thread_id_c=thread_id_c,
+            checkpoint_conn=checkpoint_conn,
+            sse_callback=sse_callback,
+        )
 
     def _emit_sse(self, event: str, data: dict[str, Any]) -> None:
         if self.sse_callback is not None:
             self.sse_callback(event, data)
 
+    def _thread_id_for(self, agent_name: str) -> str:
+        if agent_name == "agent_a":
+            return self.thread_id_a
+        if agent_name == "agent_b":
+            return self.thread_id_b
+        return self.thread_id_c
+
     def _invoke_text(self, agent: Any, prompt: str, agent_name: str) -> str:
         self._emit_sse("agent_start", {"agent": agent_name})
         chunks: list[str] = []
+        invoke_payload = {"messages": [{"role": "user", "content": prompt}]}
+        invoke_config = {"configurable": {"thread_id": self._thread_id_for(agent_name)}}
         try:
             try:
                 for stream_item in agent.stream(
-                    {"messages": [{"role": "user", "content": prompt}]},
+                    invoke_payload,
                     stream_mode="messages",
+                    config=invoke_config,
                 ):
                     if not isinstance(stream_item, tuple) or len(stream_item) != 2:
                         continue
@@ -277,7 +315,7 @@ class DeepAgentClient(BaseAgentClient):
             text = "".join(chunks).strip()
             if not text:
                 # 兼容某些模型不返回 chunk 的场景，回退到普通 invoke。
-                result = agent.invoke({"messages": [{"role": "user", "content": prompt}]})
+                result = agent.invoke(invoke_payload, config=invoke_config)
                 text = _extract_last_text(result)
                 if text:
                     self._emit_sse("agent_output_chunk", {"agent": agent_name, "text": text})
