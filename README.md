@@ -65,8 +65,13 @@ PYTHONPATH=src python -m multi_agent_pipeline.cli --prompt "写一个电商登�
 
 ## 4. 运行流程（Human in the Loop）
 
-每轮固定执行：
-1. `Agent A` 产出/修订需求开发文档
+先执行：
+1. `Pre-Agent` 根据用户需求生成 A/B/C 的临时角色 Prompt
+2. 用户确认 Pre-Agent 方案（可补充反馈）
+3. 进入 `A -> B -> C` 主流程
+
+每轮固定执行主流程：
+1. `Agent A` 产出/修订目标内容
 2. `Agent B` 按 checklist 挑刺
 3. `Agent C` 评估 B 的问题是否合理
 
@@ -75,6 +80,8 @@ PYTHONPATH=src python -m multi_agent_pipeline.cli --prompt "写一个电商登�
 - `是否进入新一轮 ABC 流程？(y/n)`
 
 也就是：不做自动无限循环，是否继续完全由你控制。
+
+临时 Prompt 文档会落到 `doc/.tmp/`，流程结束自动清理。
 
 ## 5. 记忆机制（已启用）
 
@@ -101,6 +108,7 @@ MultiAgentDoc/
 │       ├── errors.py        # 统一错误码
 │       ├── permissions.py   # A/B/C 工具权限白名单
 │       ├── pipeline.py      # 单轮 A->B->C 的 LangGraph 流程
+│       ├── pre_agent.py     # Pre-Agent：按需求生成 A/B/C 临时 Prompt
 │       └── sse.py           # SSE 事件输出
 ├── config.example.yaml      # 配置模板
 ├── pyproject.toml

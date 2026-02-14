@@ -15,6 +15,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 
 from .config import AppConfig
 from .errors import AppError, ErrorCode
+from .pre_agent import PromptPlan, default_prompt_plan
 from .permissions import (
     AGENT_A_ALLOWED_TOOLS,
     AGENT_BC_ALLOWED_TOOLS,
@@ -25,55 +26,54 @@ from .permissions import (
 SseCallback = Callable[[str, dict[str, Any]], None]
 
 
-def _agent_a_system_prompt() -> str:
+def _agent_a_system_prompt(plan: PromptPlan) -> str:
     return (
-        "你是 Agent A，职责是需求拆解与《可执行开发文档》编写，不是编码实现。"
-        "你可以读取和修改文件用于文档迭代，但最终输出必须是需求开发文档，不得输出前端页面源码。"
+        "你是 Agent A。"
+        f"你的角色定位: {plan.agent_a_prompt}。"
+        "请根据用户目标生成首版与迭代版文本成品。"
     )
 
 
-def _agent_b_system_prompt() -> str:
+def _agent_b_system_prompt(plan: PromptPlan) -> str:
     return (
-        "你是 Agent B，职责是文档校验与挑战，禁止写文件。"
-        "你必须按 checklist 挑刺，并识别文档是否错误地输出了实现代码。"
+        "你是 Agent B，禁止写文件。"
+        f"你的角色定位: {plan.agent_b_prompt}。"
+        "你必须按 checklist 挑刺。"
         "请只输出 JSON: {\"issues\": [\"...\"]}。"
     )
 
 
-def _agent_c_system_prompt() -> str:
+def _agent_c_system_prompt(plan: PromptPlan) -> str:
     return (
-        "你是 Agent C，职责是评估 Agent B 的问题是否合理，禁止写文件。"
+        "你是 Agent C，禁止写文件。"
+        f"你的角色定位: {plan.agent_c_prompt}。"
+        "你负责评估 Agent B 的问题是否合理。"
         "请只输出 JSON: {\"judgement\": \"reasonable|unreasonable\", \"reason\": \"...\"}。"
     )
 
 
-def _build_clarify_prompt(user_prompt: str, feedback: str) -> str:
+def _build_clarify_prompt(plan: PromptPlan, user_prompt: str, feedback: str) -> str:
     return (
-        "请只做需求理解与澄清，不要做实现方案，不要生成页面源码。"
-        "\n硬性约束: 禁止输出任何 HTML/CSS/JS/代码实现。"
-        "\n输出格式: 1) 需求摘要 2) 关键功能点 3) 边界与异常 4) 待确认问题。"
+        "请做需求理解与澄清。"
+        f"\n目标内容类型: {plan.content_goal}"
+        f"\n输出要求: {plan.output_requirements}"
+        "\n输出格式: 1) 需求摘要 2) 关键要点 3) 边界与异常 4) 待确认问题。"
         f"\n用户需求: {user_prompt}"
         f"\n用户反馈: {feedback or '无'}"
     )
 
 
 def _build_draft_prompt(
+    plan: PromptPlan,
     user_prompt: str,
     clarified_requirement: str,
     issues: list[str],
     c_reason: str,
 ) -> str:
     return (
-        "请仅输出《可执行开发文档》，不要输出实现代码。"
-        "\n硬性约束: 禁止输出 HTML/CSS/JS/代码块/具体源码。"
-        "\n文档必须包含以下 Markdown 标题:"
-        "\n## 需求背景与目标"
-        "\n## 功能点描述"
-        "\n## 异常场景覆盖"
-        "\n## 业务逻辑设计"
-        "\n## 开发任务拆解"
-        "\n## 验收标准"
-        "\n## 风险与待确认项"
+        f"请输出目标内容成品，目标类型: {plan.content_goal}。"
+        f"\n输出要求: {plan.output_requirements}"
+        "\n请使用 Markdown 输出，并保证结构清晰、可审阅。"
         f"\n用户需求: {user_prompt}"
         f"\n需求确认: {clarified_requirement}"
         f"\n待修复问题: {issues if issues else '无'}"
@@ -82,28 +82,32 @@ def _build_draft_prompt(
 
 
 def _build_review_prompt(
+    plan: PromptPlan,
     user_prompt: str,
     demo_doc: str,
     checklist: list[str],
     c_reason: str,
 ) -> str:
     return (
-        "请从校验视角审查文档并返回问题列表。"
-        "\n如果发现文档里出现 HTML/CSS/JS/代码实现，必须判定为严重问题并写入 issues。"
+        "请从校验视角审查当前内容并返回问题列表。"
+        f"\n目标内容类型: {plan.content_goal}"
+        f"\n校验角色: {plan.agent_b_prompt}"
         "\n请只输出 JSON: {\"issues\": [\"...\"]}。"
         f"\n用户需求: {user_prompt}"
-        f"\nDemo文档:\n{demo_doc}"
+        f"\n当前内容:\n{demo_doc}"
         f"\n校验清单: {checklist}"
         f"\nAgent C 反馈(若有): {c_reason or '无'}"
     )
 
 
-def _build_judge_prompt(user_prompt: str, demo_doc: str, issues: list[str]) -> str:
+def _build_judge_prompt(plan: PromptPlan, user_prompt: str, demo_doc: str, issues: list[str]) -> str:
     return (
         "请评估 Agent B 提出的问题是否合理并返回 JSON。"
+        f"\n目标内容类型: {plan.content_goal}"
+        f"\n判定角色: {plan.agent_c_prompt}"
         "\n请只输出 JSON: {\"judgement\": \"reasonable|unreasonable\", \"reason\": \"...\"}。"
         f"\n用户需求: {user_prompt}"
-        f"\nDemo文档:\n{demo_doc}"
+        f"\n当前内容:\n{demo_doc}"
         f"\n问题清单: {issues}"
     )
 
@@ -156,23 +160,27 @@ class BaseAgentClient:
         raise NotImplementedError
 
 
+@dataclass(slots=True)
 class MockAgentClient(BaseAgentClient):
     """本地离线兜底，方便做 MVP 验证。"""
 
+    prompt_plan: PromptPlan
+
     def clarify_requirement(self, user_prompt: str, feedback: str) -> str:
         if feedback.strip():
-            return f"需求摘要: {user_prompt}\n补充反馈: {feedback}"
-        return f"需求摘要: {user_prompt}"
+            return f"目标内容: {self.prompt_plan.content_goal}\n需求摘要: {user_prompt}\n补充反馈: {feedback}"
+        return f"目标内容: {self.prompt_plan.content_goal}\n需求摘要: {user_prompt}"
 
     def draft_doc(self, user_prompt: str, clarified_requirement: str, issues: list[str], c_reason: str) -> str:
         fix_part = "\n".join(f"- 已修复: {issue}" for issue in issues) if issues else "- 首版草稿"
         c_reason_part = f"\n- C 判定意见: {c_reason}" if c_reason else ""
         return (
-            "# 可执行文档 Demo\n"
+            f"# {self.prompt_plan.content_goal} - 成品草案\n"
             f"## 原始需求\n{user_prompt}\n"
             f"## 澄清结果\n{clarified_requirement}\n"
-            "## 功能点\n- 核心流程\n- 异常处理\n"
-            "## 变更\n"
+            f"## 输出要求\n{self.prompt_plan.output_requirements}\n"
+            "## 当前版本内容\n- 核心内容草案\n- 关键细节占位\n"
+            "## 变更记录\n"
             f"{fix_part}{c_reason_part}\n"
         )
 
@@ -201,6 +209,7 @@ class DeepAgentClient(BaseAgentClient):
     agent_a: Any
     agent_b: Any
     agent_c: Any
+    prompt_plan: PromptPlan
     thread_id_a: str
     thread_id_b: str
     thread_id_c: str
@@ -212,6 +221,7 @@ class DeepAgentClient(BaseAgentClient):
         cls,
         config: AppConfig,
         workspace_root: Path,
+        prompt_plan: PromptPlan,
         sse_callback: SseCallback | None = None,
     ) -> "DeepAgentClient":
         backend = FilesystemBackend(root_dir=workspace_root, virtual_mode=False)
@@ -221,9 +231,9 @@ class DeepAgentClient(BaseAgentClient):
         checkpoint_conn = sqlite3.connect(checkpoint_dir / "agent_memory.sqlite", check_same_thread=False)
         checkpointer = SqliteSaver(checkpoint_conn)
 
-        a_prompt = _agent_a_system_prompt()
-        b_prompt = _agent_b_system_prompt()
-        c_prompt = _agent_c_system_prompt()
+        a_prompt = _agent_a_system_prompt(prompt_plan)
+        b_prompt = _agent_b_system_prompt(prompt_plan)
+        c_prompt = _agent_c_system_prompt(prompt_plan)
         thread_id_a = "agent_a_thread"
         thread_id_b = "agent_b_thread"
         thread_id_c = "agent_c_thread"
@@ -262,6 +272,7 @@ class DeepAgentClient(BaseAgentClient):
             agent_a=agent_a,
             agent_b=agent_b,
             agent_c=agent_c,
+            prompt_plan=prompt_plan,
             thread_id_a=thread_id_a,
             thread_id_b=thread_id_b,
             thread_id_c=thread_id_c,
@@ -326,11 +337,12 @@ class DeepAgentClient(BaseAgentClient):
             raise AppError(ErrorCode.LLM_CALL_FAILED, str(exc)) from exc
 
     def clarify_requirement(self, user_prompt: str, feedback: str) -> str:
-        prompt = _build_clarify_prompt(user_prompt=user_prompt, feedback=feedback)
+        prompt = _build_clarify_prompt(plan=self.prompt_plan, user_prompt=user_prompt, feedback=feedback)
         return self._invoke_text(self.agent_a, prompt, "agent_a")
 
     def draft_doc(self, user_prompt: str, clarified_requirement: str, issues: list[str], c_reason: str) -> str:
         prompt = _build_draft_prompt(
+            plan=self.prompt_plan,
             user_prompt=user_prompt,
             clarified_requirement=clarified_requirement,
             issues=issues,
@@ -340,6 +352,7 @@ class DeepAgentClient(BaseAgentClient):
 
     def review_doc(self, user_prompt: str, demo_doc: str, checklist: list[str], c_reason: str) -> list[str]:
         prompt = _build_review_prompt(
+            plan=self.prompt_plan,
             user_prompt=user_prompt,
             demo_doc=demo_doc,
             checklist=checklist,
@@ -352,7 +365,7 @@ class DeepAgentClient(BaseAgentClient):
         return ["Agent B 输出格式不合法"]
 
     def judge_issues(self, user_prompt: str, demo_doc: str, issues: list[str]) -> tuple[str, str]:
-        prompt = _build_judge_prompt(user_prompt=user_prompt, demo_doc=demo_doc, issues=issues)
+        prompt = _build_judge_prompt(plan=self.prompt_plan, user_prompt=user_prompt, demo_doc=demo_doc, issues=issues)
         parsed = _safe_json(self._invoke_text(self.agent_c, prompt, "agent_c"))
         judgement = str(parsed.get("judgement", "unreasonable")).lower()
         reason = str(parsed.get("reason", "未给出理由"))
@@ -364,11 +377,18 @@ class DeepAgentClient(BaseAgentClient):
 def build_agent_client(
     config: AppConfig,
     workspace_root: Path,
+    prompt_plan: PromptPlan | None = None,
     sse_callback: SseCallback | None = None,
 ) -> BaseAgentClient:
+    resolved_plan = prompt_plan or default_prompt_plan("通用文本内容生成")
     if config.pipeline.use_mock:
-        return MockAgentClient()
-    return DeepAgentClient.build(config=config, workspace_root=workspace_root, sse_callback=sse_callback)
+        return MockAgentClient(prompt_plan=resolved_plan)
+    return DeepAgentClient.build(
+        config=config,
+        workspace_root=workspace_root,
+        prompt_plan=resolved_plan,
+        sse_callback=sse_callback,
+    )
 
 
 def _build_langchain_model(config: AppConfig) -> Any:
